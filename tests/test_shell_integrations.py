@@ -17,6 +17,41 @@ FAKE_SSH_ADD = """printf '%s\\n' "$*" >> "$HOME/ssh-add.log"
 [ "$1" = -l ] && exit "${SSH_ADD_LIST_STATUS-0}"
 exit 0
 """
+# An agent per socket: its keys live in "<socket>.keys". 1Password's agent refuses added keys.
+FAKE_AGENT_SSH_ADD = """keys="$SSH_AUTH_SOCK.keys"
+printf '%s %s\\n' "$SSH_AUTH_SOCK" "$*" >> "$HOME/ssh-add.log"
+case $1 in
+-L) [ -s "$keys" ] && cat "$keys" && exit 0; echo "The agent has no identities."; exit 1 ;;
+-l) [ -s "$keys" ]; exit ;;
+-)  case $SSH_AUTH_SOCK in */.1password/agent.sock) exit 1 ;; esac
+    read -r marker type key comment; [ "$marker" = PRIVATE ] || exit 1
+    printf '%s %s %s\\n' "$type" "$key" "$comment" >> "$keys" ;;
+esac
+exit 0
+"""
+# 1Password's items, from "$HOME/op-items" (lines: item vault type key); "$HOME/op-locked" refuses all.
+FAKE_OP = """printf '%s\\n' "$*" >> "$HOME/op.log"
+[ -e "$HOME/op-locked" ] && { echo "[ERROR] authorization prompt dismissed" >&2; exit 1; }
+case "$1 $2" in
+"item list")
+    echo "["
+    while read -r item vault type key; do
+        printf '  {\\n    "id": "%s",\\n    "title": "t",\\n    "vault": {\\n      "id": "%s",\\n      "name": "Private"\\n    },\\n    "category": "SSH_KEY"\\n  },\\n' "$item" "$vault"
+    done < "$HOME/op-items"
+    echo "]" ;;
+"item get")
+    while read -r item vault type key; do
+        [ "$item" = "$3" ] && [ "$vault" = "$5" ] && printf '%s %s\\n' "$type" "$key" && exit 0
+    done < "$HOME/op-items"; exit 1 ;;
+read*)
+    while read -r item vault type key; do
+        [ "$2" = "op://$vault/$item/private key?ssh-format=openssh" ] && printf 'PRIVATE %s %s copied\\n' "$type" "$key" && exit 0
+    done < "$HOME/op-items"; exit 1 ;;
+esac
+exit 1
+"""
+ONE = "ssh-ed25519 AAAAone 1p-one"
+TWO = "ssh-ed25519 AAAAtwo 1p-two"
 
 
 class IntegrationTests(unittest.TestCase):
@@ -248,6 +283,125 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(log.read_text(), "--quiet --eval --agents ssh --inherit any\n")
             log.unlink()
         self.check_profile_everywhere(home, "unset SSH_CONNECTION SSH_AUTH_SOCK", check)
+
+    def system_agent(self, home):
+        directory = home / "sys"
+        directory.mkdir()
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        cwd = os.getcwd()
+        os.chdir(directory)
+        try:
+            server.bind("agent")
+        finally:
+            os.chdir(cwd)
+        return directory / "agent"
+
+    def agents_home(self, offered=(ONE,), items=(), op=True):
+        home = self.quoted_home()
+        self.tool(home, "ssh-add", FAKE_AGENT_SSH_ADD)
+        if op:
+            self.tool(home, "op", FAKE_OP)
+        (home / "op-items").write_text("".join(
+            "item%d vault%d %s\n" % (n, n, " ".join(key.split()[:2])) for n, key in enumerate(items)))
+        return home, self.agent_socket(home), self.system_agent(home)
+
+    def check_agents_everywhere(self, home, onepassword, system, check, interactive=True,
+                                held=(), before=None):
+        for shell in available_shells():
+            with self.subTest(shell=shell):
+                Path(str(onepassword) + ".keys").write_text("".join(k + "\n" for k in self.offered))
+                Path(str(system) + ".keys").write_text("".join(k + "\n" for k in held))
+                (home / "op.log").unlink(missing_ok=True)
+                result = self.run_shell("profile", PRINT_SOCK, interactive=interactive, shell=shell,
+                    home=home, before=before or "unset SSH_CONNECTION; export SSH_AUTH_SOCK=" + shlex.quote(str(system)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                check(result.stdout.splitlines()[-1] if result.stdout else "")
+
+    def held(self, system):
+        return Path(str(system) + ".keys").read_text().splitlines()
+
+    def op_calls(self, home):
+        log = home / "op.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_profile_copies_offered_1password_keys_into_system_agent(self):
+        # Only the keys 1Password's agent offers; the private key reaches ssh-add through a pipe.
+        self.offered = (ONE,)
+        home, onepassword, system = self.agents_home(items=(ONE, TWO))
+        def check(sock):
+            self.assertEqual(sock, str(system))
+            self.assertEqual(self.held(system), ["ssh-ed25519 AAAAone copied"])
+        self.check_agents_everywhere(home, onepassword, system, check)
+
+    def test_profile_selects_system_agent_already_holding_1password_keys_without_op(self):
+        self.offered = (ONE, TWO)
+        home, onepassword, system = self.agents_home(items=(ONE, TWO))
+        def check(sock):
+            self.assertEqual(sock, str(system))
+            self.assertEqual(self.op_calls(home), [])
+        self.check_agents_everywhere(home, onepassword, system, check, interactive=False,
+                                     held=("ssh-ed25519 AAAAtwo x", "ssh-ed25519 AAAAone y"))
+
+    def test_profile_does_not_ask_1password_in_a_noninteractive_shell(self):
+        # op may show an unlock prompt; ssh host cmd and IDE probes must not trigger one.
+        self.offered = (ONE,)
+        home, onepassword, system = self.agents_home(items=(ONE,))
+        def check(sock):
+            self.assertEqual(sock, str(onepassword))
+            self.assertEqual(self.op_calls(home), [])
+        self.check_agents_everywhere(home, onepassword, system, check, interactive=False)
+
+    def test_profile_keeps_1password_agent_when_1password_is_locked(self):
+        self.offered = (ONE,)
+        home, onepassword, system = self.agents_home(items=(ONE,))
+        (home / "op-locked").write_text("")
+        def check(sock):
+            self.assertEqual(sock, str(onepassword))
+            self.assertEqual(self.held(system), [])
+        self.check_agents_everywhere(home, onepassword, system, check)
+
+    def test_profile_keeps_1password_agent_without_op(self):
+        self.offered = (ONE,)
+        home, onepassword, system = self.agents_home(items=(ONE,), op=False)
+        self.check_agents_everywhere(home, onepassword, system,
+                                     lambda sock: self.assertEqual(sock, str(onepassword)))
+
+    def test_profile_keeps_1password_agent_when_a_key_cannot_be_copied(self):
+        self.offered = (ONE, TWO)
+        home, onepassword, system = self.agents_home(items=(ONE,))
+        self.check_agents_everywhere(home, onepassword, system,
+                                     lambda sock: self.assertEqual(sock, str(onepassword)))
+
+    def test_profile_keeps_1password_agent_when_it_offers_no_keys(self):
+        self.offered = ()
+        home, onepassword, system = self.agents_home(items=(ONE,))
+        self.check_agents_everywhere(home, onepassword, system,
+                                     lambda sock: self.assertEqual(sock, str(onepassword)))
+
+    def test_profile_does_not_treat_a_link_to_1password_as_the_system_agent(self):
+        # A tmux host's predictable link may already point at 1Password's socket.
+        self.offered = (ONE,)
+        home, onepassword, system = self.agents_home(items=(ONE,))
+        link = home / "link"
+        link.symlink_to(onepassword)
+        def check(sock):
+            self.assertEqual(sock, str(onepassword))
+            self.assertEqual(self.op_calls(home), [])
+        self.check_agents_everywhere(home, onepassword, system, check,
+                                     before="unset SSH_CONNECTION; export SSH_AUTH_SOCK=" + shlex.quote(str(link)))
+
+    def test_profile_starts_system_agent_with_keychain_when_none_inherited(self):
+        self.offered = (ONE,)
+        home, onepassword, system = self.agents_home(items=(ONE,))
+        # keychain must not inherit 1Password's agent as "the system agent".
+        self.tool(home, "keychain", 'printf "%s\\n" "${SSH_AUTH_SOCK-unset}" >> "$HOME/keychain.log"\n'
+                  "printf 'SSH_AUTH_SOCK=%s; export SSH_AUTH_SOCK;\\n' " + shlex.quote(shlex.quote(str(system))) + "\n")
+        def check(sock):
+            self.assertEqual(sock, str(system))
+            self.assertNotIn(str(onepassword), (home / "keychain.log").read_text())
+        self.check_agents_everywhere(home, onepassword, system, check,
+                                     before="unset SSH_CONNECTION SSH_AUTH_SOCK")
 
     def test_tmux_host_links_predictable_socket_to_1password(self):
         sock = self.agent_socket()

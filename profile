@@ -119,9 +119,74 @@ _set_1password_ssh_agent() {
 	if [ -n "${SSH_CONNECTION-}" ] && [ -n "${SSH_AUTH_SOCK-}" ]; then
 		return 0
 	fi
+	_system_sock=${SSH_AUTH_SOCK-}
 	SSH_AUTH_SOCK=$_onepassword_sock
 	export SSH_AUTH_SOCK
 	_ssh_agent_is_1password=yes
+	_hold_1password_keys_in_system_agent
+}
+
+# The keys an agent offers, as "type key" lines (comments differ between agents).
+_dotfiles_agent_keys() (
+	SSH_AUTH_SOCK=$1
+	export SSH_AUTH_SOCK
+	ssh-add -L 2>/dev/null | awk 'NF >= 2 && $1 !~ /^The$/ { print $1, $2 }'
+)
+
+# Does agent $1 hold every key agent $2 offers? An agent offering none says no.
+_dotfiles_agent_holds_keys_of() (
+	wanted=$(_dotfiles_agent_keys "$2")
+	[ -n "$wanted" ] || return 1
+	held=$(_dotfiles_agent_keys "$1")
+	printf '%s\n' "$wanted" | while read -r type key; do
+		printf '%s\n' "$held" | grep -qxF "$type $key" || exit 1
+	done
+)
+
+# Copy into agent $1 the private keys, stored in 1Password, of the keys 1Password's agent $2
+# offers. Each key goes from op to ssh-add through a pipe: never a variable, never a file.
+_dotfiles_copy_1password_keys() (
+	op=$(_dotfiles_command op) || return 1
+	wanted=$(_dotfiles_agent_keys "$2")
+	[ -n "$wanted" ] || return 1
+	# op item list's JSON, one item per "id" with its vault's "id" after it.
+	"$op" item list --categories "SSH Key" --format json </dev/null 2>/dev/null \
+		| awk -F'"' '/"vault": *[{]/ { invault = 1; next }
+			/"id": *"/ { if (invault) { print item, $4; invault = 0 } else item = $4 }' \
+		| while read -r item vault; do
+			public=$("$op" item get "$item" --vault "$vault" --fields "public key" </dev/null 2>/dev/null) \
+				|| continue
+			public=$(printf '%s\n' "$public" | awk '{ print $1, $2; exit }')
+			printf '%s\n' "$wanted" | grep -qxF "$public" || continue
+			"$op" read "op://$vault/$item/private key?ssh-format=openssh" </dev/null 2>/dev/null \
+				| SSH_AUTH_SOCK=$1 ssh-add - >/dev/null 2>&1
+		done
+)
+
+# The system agent keeps keys until it stops; 1Password's agent asks again. Hold 1Password's
+# keys in the system agent too and use it, once every key is there. Private keys stay stored
+# only in 1Password. Asking op may prompt to unlock, so only an interactive shell asks; any
+# shell uses a system agent that already holds them. Otherwise 1Password's agent stays.
+_hold_1password_keys_in_system_agent() {
+	if [ ! -S "$_system_sock" ]; then
+		_system_sock=""
+		if _keychain=$(_dotfiles_command keychain); then
+			_system_sock=$(unset SSH_AUTH_SOCK SSH_AGENT_PID
+				eval "$(_dotfiles_hook "$_keychain" --quiet --eval --agents ssh --inherit any)"
+				printf '%s' "${SSH_AUTH_SOCK-}")
+		fi
+	fi
+	[ -S "$_system_sock" ] || return 0
+	# A tmux host's predictable link may already lead to 1Password's own socket.
+	[ "$_system_sock" -ef "$_onepassword_sock" ] && return 0
+	if ! _dotfiles_agent_holds_keys_of "$_system_sock" "$_onepassword_sock"; then
+		[ -n "${PS1-}" ] && [ -z "${INTELLIJ_ENVIRONMENT_READER-}" ] || return 0
+		_dotfiles_copy_1password_keys "$_system_sock" "$_onepassword_sock"
+		_dotfiles_agent_holds_keys_of "$_system_sock" "$_onepassword_sock" || return 0
+	fi
+	SSH_AUTH_SOCK=$_system_sock
+	export SSH_AUTH_SOCK
+	_ssh_agent_is_1password=no
 }
 
 _set_ssh() {
