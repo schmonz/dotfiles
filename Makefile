@@ -27,6 +27,7 @@ dotfiles-ssh:
 
 dotfiles-synonyms: dotfiles-typical
 	$(LINK) "$${HOME}/.profile" "$${HOME}/.zprofile"
+	$(LINK) "$${HOME}/.profile" "$${HOME}/.bash_profile"
 	$(LINK) "$${HOME}/.bashrc" "$${HOME}/.zshrc"
 	$(LINK) "$${HOME}/.bashrc" "$${HOME}/.kshrc"
 
