@@ -112,18 +112,44 @@ _set_tmux() {
 # 1Password's agent socket has the same path on Linux and on Mavericks (via Mavergreen's op).
 # Starting the agent is theirs: Linux 1Password's setting, or `op ssh-agent install-launchd`.
 # Don't check liveness: shells opened before the agent is up should use it once it is.
-_set_1password_ssh_agent() {
-	_onepassword_sock="$HOME/.1password/agent.sock"
+_onepassword_sock="$HOME/.1password/agent.sock"
+
+# By default ssh uses the system agent, holding the keys 1Password's agent offers: it keeps
+# them until it stops, where 1Password's agent asks again. DOTFILES_SSH_AGENT=1password (say,
+# in ~/.profile.local) uses 1Password's agent itself.
+_set_ssh_agent() {
 	[ -S "$_onepassword_sock" ] || return 0
 	# An agent forwarded by `ssh -A` takes precedence.
 	if [ -n "${SSH_CONNECTION-}" ] && [ -n "${SSH_AUTH_SOCK-}" ]; then
 		return 0
 	fi
-	_system_sock=${SSH_AUTH_SOCK-}
-	SSH_AUTH_SOCK=$_onepassword_sock
-	export SSH_AUTH_SOCK
-	_ssh_agent_is_1password=yes
+	if [ "${DOTFILES_SSH_AGENT-}" = 1password ]; then
+		SSH_AUTH_SOCK=$_onepassword_sock
+		export SSH_AUTH_SOCK
+		_ssh_agent_is_1password=yes
+		return 0
+	fi
+	_set_system_ssh_agent
 	_hold_1password_keys_in_system_agent
+}
+
+# The inherited agent, unless it is 1Password's: a shell set up before, or one that asked for
+# 1Password's agent, passes it on, as can a tmux host's predictable link. Then launchd's, on
+# macOS; then one keychain starts or reuses, without inheriting 1Password's.
+_set_system_ssh_agent() {
+	if [ -S "${SSH_AUTH_SOCK-}" ] && ! [ "$SSH_AUTH_SOCK" -ef "$_onepassword_sock" ]; then
+		return 0
+	fi
+	unset SSH_AUTH_SOCK SSH_AGENT_PID
+	# Mavericks: /tmp/launch-*/Listeners; later: /tmp/com.apple.launchd.*/Listeners.
+	_sock=$(find -H "${_DOTFILES_LAUNCHD_TMP-/tmp}" -maxdepth 2 -type s -name Listeners \
+		-user "$(id -u)" 2>/dev/null | head -n 1)
+	if [ -n "$_sock" ]; then
+		SSH_AUTH_SOCK=$_sock
+		export SSH_AUTH_SOCK
+	elif _keychain=$(_dotfiles_command keychain); then
+		eval "$(_dotfiles_hook "$_keychain" --quiet --eval --agents ssh --inherit any)"
+	fi
 }
 
 # The keys an agent offers, as "type key" lines (comments differ between agents).
@@ -144,49 +170,50 @@ _dotfiles_agent_holds_keys_of() (
 )
 
 # Copy into agent $1 the private keys, stored in 1Password, of the keys 1Password's agent $2
-# offers. Each key goes from op to ssh-add through a pipe: never a variable, never a file.
+# offers. Each op call may ask to unlock 1Password, so there are two: list the SSH Key items,
+# then inject every item's public and private key at once. The keys go from op through awk to
+# ssh-add in pipes: never a variable, never a file. One shell at a time asks; the others,
+# such as tabs opened together at login, go on without the keys.
 _dotfiles_copy_1password_keys() (
 	op=$(_dotfiles_command op) || return 1
 	wanted=$(_dotfiles_agent_keys "$2")
 	[ -n "$wanted" ] || return 1
+	lock="${TMPDIR:-/tmp}/dotfiles-ssh-keys-$(id -u).lock"
+	if ! mkdir "$lock" 2>/dev/null; then
+		holder=$(cat "$lock/pid" 2>/dev/null)
+		[ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && return 1
+		rm -rf "$lock"
+		mkdir "$lock" 2>/dev/null || return 1
+	fi
+	trap 'rm -rf "$lock"' EXIT
+	trap 'exit 1' HUP INT TERM
+	# This subshell's own process: $$ names the login shell, which outlives an interrupted copy.
+	sh -c 'echo "$PPID"' > "$lock/pid"
 	# op item list's JSON, one item per "id" with its vault's "id" after it.
-	"$op" item list --categories "SSH Key" --format json </dev/null 2>/dev/null \
+	template=$("$op" item list --categories "SSH Key" --format json </dev/null 2>/dev/null \
 		| awk -F'"' '/"vault": *[{]/ { invault = 1; next }
-			/"id": *"/ { if (invault) { print item, $4; invault = 0 } else item = $4 }' \
-		| while read -r item vault; do
-			public=$("$op" item get "$item" --vault "$vault" --fields "public key" </dev/null 2>/dev/null) \
-				|| continue
-			public=$(printf '%s\n' "$public" | awk '{ print $1, $2; exit }')
-			printf '%s\n' "$wanted" | grep -qxF "$public" || continue
-			"$op" read "op://$vault/$item/private key?ssh-format=openssh" </dev/null 2>/dev/null \
-				| SSH_AUTH_SOCK=$1 ssh-add - >/dev/null 2>&1
-		done
+			/"id": *"/ { if (invault) { ref = "{{ op://" $4 "/" item; invault = 0
+				print ref "/public key }}"; print ref "/private key?ssh-format=openssh }}" }
+				else item = $4 }')
+	[ -n "$template" ] || return 1
+	printf '%s\n' "$template" | "$op" inject 2>/dev/null \
+		| WANTED=$wanted SSH_AUTH_SOCK=$1 awk '
+			BEGIN { n = split(ENVIRON["WANTED"], w, "\n"); for (i = 1; i <= n; i++) want[w[i]] = 1
+				add = "ssh-add - >/dev/null 2>&1" }
+			/^-----BEGIN / { inkey = 1 }
+			inkey { if (take) print | add
+				if (/^-----END /) { inkey = 0; if (take) close(add); take = 0 }
+				next }
+			NF >= 2 { take = (($1 " " $2) in want) }'
 )
 
-# The system agent keeps keys until it stops; 1Password's agent asks again. Hold 1Password's
-# keys in the system agent too and use it, once every key is there. Private keys stay stored
-# only in 1Password. Asking op may prompt to unlock, so only an interactive shell asks; any
-# shell uses a system agent that already holds them. Otherwise 1Password's agent stays.
+# Asking op may prompt to unlock, so only an interactive shell asks; any shell uses a system
+# agent that already holds the keys, and otherwise goes on without them.
 _hold_1password_keys_in_system_agent() {
-	if [ ! -S "$_system_sock" ]; then
-		_system_sock=""
-		if _keychain=$(_dotfiles_command keychain); then
-			_system_sock=$(unset SSH_AUTH_SOCK SSH_AGENT_PID
-				eval "$(_dotfiles_hook "$_keychain" --quiet --eval --agents ssh --inherit any)"
-				printf '%s' "${SSH_AUTH_SOCK-}")
-		fi
-	fi
-	[ -S "$_system_sock" ] || return 0
-	# A tmux host's predictable link may already lead to 1Password's own socket.
-	[ "$_system_sock" -ef "$_onepassword_sock" ] && return 0
-	if ! _dotfiles_agent_holds_keys_of "$_system_sock" "$_onepassword_sock"; then
-		[ -n "${PS1-}" ] && [ -z "${INTELLIJ_ENVIRONMENT_READER-}" ] || return 0
-		_dotfiles_copy_1password_keys "$_system_sock" "$_onepassword_sock"
-		_dotfiles_agent_holds_keys_of "$_system_sock" "$_onepassword_sock" || return 0
-	fi
-	SSH_AUTH_SOCK=$_system_sock
-	export SSH_AUTH_SOCK
-	_ssh_agent_is_1password=no
+	[ -S "${SSH_AUTH_SOCK-}" ] || return 0
+	_dotfiles_agent_holds_keys_of "$SSH_AUTH_SOCK" "$_onepassword_sock" && return 0
+	[ -n "${PS1-}" ] && [ -z "${INTELLIJ_ENVIRONMENT_READER-}" ] || return 0
+	_dotfiles_copy_1password_keys "$SSH_AUTH_SOCK" "$_onepassword_sock"
 }
 
 _set_ssh() {
@@ -214,6 +241,9 @@ _set_client_specific() {
 	:
 }
 
+# Settings for this machine only, such as DOTFILES_SSH_AGENT.
+[ -f "$HOME/.profile.local" ] && [ -r "$HOME/.profile.local" ] && . "$HOME/.profile.local"
+
 _set_cvs
 _set_pkgsrc_path
 _set_local_path
@@ -223,7 +253,7 @@ _set_termcolors
 _set_cdpath
 _set_git
 _set_man
-_set_1password_ssh_agent
+_set_ssh_agent
 _set_tmux
 _set_ssh
 _set_interactive_shell_goodies
