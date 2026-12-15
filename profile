@@ -216,15 +216,34 @@ _hold_1password_keys_in_system_agent() {
 	_dotfiles_copy_1password_keys "$SSH_AUTH_SOCK" "$_onepassword_sock"
 }
 
+_dotfiles_load_apple_ssh_keychain() (
+	[ "$(uname -s)" = Darwin ] || return 0
+	ssh_add=$(_dotfiles_command ssh-add) || return 0
+	# Exit 1 alone isn't enough: only a reachable, empty agent should get keys.
+	if identities=$(LC_ALL=C "$ssh_add" -l 2>/dev/null); then
+		return 0
+	else
+		[ "$?" -eq 1 ] && [ "$identities" = 'The agent has no identities.' ] || return 0
+	fi
+	# Ask the selected executable for usage without handing it an agent socket.
+	# Darwin alone doesn't tell us which OpenSSH build PATH selected.
+	if SSH_AUTH_SOCK= LC_ALL=C "$ssh_add" '-?' </dev/null 2>&1 \
+		| LC_ALL=C grep -Eq '(^|[[:space:]])--apple-load-keychain([[:space:]]|$)'; then
+		LC_ALL=C "$ssh_add" --apple-load-keychain >/dev/null 2>&1 || :
+	fi
+)
+
 _set_ssh() {
-	# 1Password's agent refuses added keys; loading the keychain into it is a wasted call.
+	# 1Password's agent refuses added keys; leave it alone.
 	[ "${_ssh_agent_is_1password-}" = yes ] && return 0
-	ssh-add -l >/dev/null 2>&1 || ssh-add --apple-load-keychain >/dev/null 2>&1
-	# Start or reuse an agent; ssh-config's AddKeysToAgent loads whichever key ssh uses.
 	if [ -z "${SSH_AUTH_SOCK-}" ]; then
+		# Start or reuse an agent; AddKeysToAgent loads whichever key ssh uses.
 		if _keychain=$(_dotfiles_command keychain); then
 			eval "$(_dotfiles_hook "$_keychain" --quiet --eval --agents ssh --inherit any)"
 		fi
+	# Don't put local keys into a forwarded agent.
+	elif [ -z "${SSH_CONNECTION-}" ]; then
+		_dotfiles_load_apple_ssh_keychain
 	fi
 }
 

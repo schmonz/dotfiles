@@ -14,7 +14,15 @@ PRINT_SOCK = 'printf "%s\\n" "${SSH_AUTH_SOCK-unset}"'
 SYSTEM_SOCK = "/tmp/ssh-agent-dotfiles-test-tmux"
 # A function named ssh-add is a syntax error in ksh and dash, so profile finds this in ~/bin.
 FAKE_SSH_ADD = """printf '%s\\n' "$*" >> "$HOME/ssh-add.log"
-[ "$1" = -l ] && exit "${SSH_ADD_LIST_STATUS-0}"
+case $1 in
+-l) printf '%s\\n' "${SSH_ADD_IDENTITIES-}"; exit "${SSH_ADD_LIST_STATUS-0}" ;;
+'-?')
+    [ -z "$SSH_AUTH_SOCK" ] || { echo 'usage probe got an agent' >> "$HOME/ssh-add.log"; exit 1; }
+    printf '%s\\n' "${SSH_ADD_USAGE-}" >&2
+    exit 1 ;;
+--apple-load-keychain)
+    [ -n "$SSH_AUTH_SOCK" ] || echo 'load lost its agent' >> "$HOME/ssh-add.log" ;;
+esac
 exit 0
 """
 # An agent per socket: its keys live in "<socket>.keys". 1Password's agent refuses added keys.
@@ -287,18 +295,42 @@ class IntegrationTests(unittest.TestCase):
         self.assert_profile_sock(home, sock, before=
             'export SSH_CONNECTION="10.0.0.1 1 10.0.0.2 22" DOTFILES_SSH_AGENT=1password; unset SSH_AUTH_SOCK')
 
+    def check_apple_keychain(self, home, expected, os_name="Darwin", status=1,
+                             identities="The agent has no identities.", usage="ssh-add --apple-load-keychain",
+                             extra=":"):
+        self.tool(home, "uname", "printf '%s\\n' " + shlex.quote(os_name) + "\n")
+        before = ('unset SSH_CONNECTION; export SSH_ADD_LIST_STATUS=%s SSH_ADD_IDENTITIES=%s SSH_ADD_USAGE=%s; '
+                  % (status, shlex.quote(identities), shlex.quote(usage))) + extra
+        self.check_profile_everywhere(home, before,
+            lambda _: self.assertEqual(self.ssh_add_calls(home), expected))
+
     def test_profile_loads_keychain_into_empty_system_agent(self):
+        self.check_apple_keychain(self.quoted_home(), ["-l", "-?", "--apple-load-keychain"])
+
+    def test_profile_uses_only_the_selected_ssh_add_and_does_not_guess_legacy_flags(self):
         home = self.quoted_home()
-        self.check_profile_everywhere(home, "unset SSH_CONNECTION; export SSH_ADD_LIST_STATUS=1",
-            lambda _: self.assertEqual(self.ssh_add_calls(home), ["-l", "--apple-load-keychain"]))
+        self.tool(self.first, "ssh-add", 'printf "ssh-add --apple-load-keychain\\n" >&2; exit 1\n')
+        for usage in ("usage: ssh-add [-l]", "usage: ssh-add [-AKl]", "ssh-add --apple-use-keychain"):
+            with self.subTest(usage=usage):
+                self.check_apple_keychain(home, ["-l", "-?"], usage=usage)
+
+    def test_profile_does_not_probe_ssh_add_for_keychain_on_linux(self):
+        self.check_apple_keychain(self.quoted_home(), [], os_name="Linux")
+
+    def test_profile_does_not_load_keychain_if_agent_has_keys_or_cannot_be_listed(self):
+        home = self.quoted_home()
+        for status, output in ((0, "a key"), (1, "agent failure"), (2, "")):
+            with self.subTest(status=status):
+                self.check_apple_keychain(home, ["-l"], status=status, identities=output)
+
+    def test_profile_does_not_load_keychain_into_a_forwarded_agent(self):
+        self.check_apple_keychain(self.quoted_home(), [], extra="export SSH_CONNECTION=forwarded")
 
     def test_profile_does_not_load_keychain_into_1password_agent(self):
         # 1Password's agent refuses added keys; asking is a wasted call at every login.
         home = self.quoted_home()
         self.agent_socket(home)
-        self.check_profile_everywhere(home,
-            "unset SSH_CONNECTION; export SSH_ADD_LIST_STATUS=1 DOTFILES_SSH_AGENT=1password",
-            lambda _: self.assertNotIn("--apple-load-keychain", self.ssh_add_calls(home)))
+        self.check_apple_keychain(home, [], extra="export DOTFILES_SSH_AGENT=1password")
 
     def test_profile_starts_agent_with_keychain_without_naming_a_key(self):
         # AddKeysToAgent loads whichever key ssh uses; naming one here would miss the rest.
@@ -307,6 +339,7 @@ class IntegrationTests(unittest.TestCase):
         log = home / "keychain.log"
         def check(_):
             self.assertEqual(log.read_text(), "--quiet --eval --agents ssh --inherit any\n")
+            self.assertEqual(self.ssh_add_calls(home), [])
             log.unlink()
         self.check_profile_everywhere(home, "unset SSH_CONNECTION SSH_AUTH_SOCK", check)
 
