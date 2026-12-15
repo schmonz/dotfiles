@@ -83,7 +83,8 @@ def preference(relative, data, legacy=(), merge=None):
     previous = read_json(record, {})
     if path.is_symlink():
         targets = [ROOT / p for p in legacy]
-        if Path(os.readlink(path)) not in targets:
+        # A previous installation may have reached this checkout through another symlink.
+        if path.resolve() not in {target.resolve() for target in targets}:
             raise RuntimeError('Refusing to replace unrelated link: ' + str(path))
     elif path.exists():
         if not path.is_file():
@@ -266,7 +267,8 @@ def plugin_entries(client):
     if client == 'claude':
         return json.loads(run('claude', 'plugin', 'list', '--json'))
     if client == 'codex':
-        return json.loads(run('codex', 'plugin', 'list', '--json'))['installed']
+        # Reconcile the local marketplace without waiting on Codex's remote catalog.
+        return json.loads(run('codex', 'plugin', 'list', '--disable', 'remote_plugin', '--json'))['installed']
     return json.loads(run('agy', 'plugin', 'list', '--json'))
 
 
@@ -299,8 +301,8 @@ def register(client, package, base, version):
                     'source': {'source': 'local', 'path': './plugin'},
                     'policy': {'installation': 'AVAILABLE', 'authentication': 'ON_INSTALL'}}],
             })
-            run('codex', 'plugin', 'marketplace', 'add', market, '--json')
-            run('codex', 'plugin', 'add', selector, '--json')
+            run('codex', 'plugin', 'marketplace', 'add', market, '--disable', 'remote_plugin', '--json')
+            run('codex', 'plugin', 'add', selector, '--disable', 'remote_plugin', '--json')
     entry = entry_for(client, package, plugin_entries(client))
     if not entry or entry.get('version') != version or not entry.get('enabled'):
         raise RuntimeError('{} did not report enabled {} {}'.format(client, package, version))

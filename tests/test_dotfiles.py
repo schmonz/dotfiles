@@ -187,8 +187,10 @@ class DotfilesTests(unittest.TestCase):
         agent.mkdir(parents=True)
         old = self.checkout / 'pi-settings.json'
         old.write_text('{"deviceId":"local"}')
-        (agent / 'settings.json').symlink_to(old)
-        (agent / 'i-have-adhd.json').symlink_to(self.checkout / 'pi-i-have-adhd.json')
+        alias = self.home / 'alternate checkout path'
+        alias.symlink_to(self.checkout)
+        (agent / 'settings.json').symlink_to(alias / 'pi-settings.json')
+        (agent / 'i-have-adhd.json').symlink_to(alias / 'pi-i-have-adhd.json')
         result = self.make('dotfiles-agents-pi')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(old.read_text(), '{"deviceId":"local"}')
