@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Install agent preferences and reconcile a shared, per-user package store."""
+import argparse
+from contextlib import contextmanager
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+HOME = Path.home().resolve()
+STORE = HOME / '.local/share/dotfiles-agents'
+SOURCES = json.loads((ROOT / 'agents/sources.json').read_text())
+CLIENTS = {
+    'claude': ('claude', '.claude'), 'agy': ('agy', '.gemini/config'),
+    'codex': ('codex', '.codex'), 'pi': ('pi', '.pi/agent'),
+}
+
+
+def run(*args):
+    result = subprocess.run(args, cwd=STORE, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=180)
+    if result.returncode:
+        raise RuntimeError('{}: {}'.format(' '.join(map(str, args)),
+                           (result.stderr or result.stdout).strip()[-2000:]))
+    return result.stdout
+
+
+def atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        tmp = Path(output.name)
+        try:
+            output.write(data)
+            output.close()
+            tmp.replace(path)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+
+def write_json(path, value):
+    atomic(path, (json.dumps(value, indent=2) + '\n').encode())
+
+
+def read_json(path, default=None):
+    return json.loads(path.read_text()) if path.is_file() else default
+
+
+def swap_link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+        link = Path(stage) / 'link'
+        link.symlink_to(target)
+        link.replace(path)
+
+
+def managed_link(path, target, legacy=()):
+    if path.is_symlink():
+        old = path.readlink() if hasattr(path, 'readlink') else Path(os.readlink(path))
+        if old == target or path.resolve() == target.resolve():
+            return
+        if old not in legacy:
+            raise RuntimeError('Refusing to replace unrelated link: ' + str(path))
+    elif path.exists():
+        raise RuntimeError('Refusing to replace local file or directory: ' + str(path))
+    swap_link(path, target)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def preference(relative, data, legacy=(), merge=None):
+    path = HOME / relative
+    record = STORE / 'preferences' / relative
+    previous = read_json(record, {})
+    if path.is_symlink():
+        targets = [ROOT / p for p in legacy]
+        if Path(os.readlink(path)) not in targets:
+            raise RuntimeError('Refusing to replace unrelated link: ' + str(path))
+    elif path.exists():
+        if not path.is_file():
+            raise RuntimeError('Refusing to replace local directory: ' + str(path))
+        current = path.read_bytes()
+        if current == data:
+            if not previous:
+                write_json(record, {'baseline': digest(data), 'installed': digest(data)})
+            return
+        if previous.get('baseline') == digest(data) and merge is None:
+            return
+        if merge and previous:
+            data_on_disk = merge(current, data)
+            atomic(path, data_on_disk)
+            write_json(record, {'baseline': digest(data), 'installed': digest(data_on_disk)})
+            return
+        if digest(current) != previous.get('installed'):
+            raise RuntimeError('Refusing to overwrite local settings: ' + str(path))
+    atomic(path, data)
+    write_json(record, {'baseline': digest(data), 'installed': digest(data)})
+
+
+def agy_swarm(current, desired):
+    obj = json.loads(current)
+    obj.setdefault('plugins', {})['swarm'] = json.loads(desired)['plugins']['swarm']
+    return (json.dumps(obj, indent=2) + '\n').encode()
+
+
+def install(client):
+    policy = (ROOT / 'agents/policy.md').read_bytes()
+    if client == 'claude':
+        preference('.claude/settings.json', (ROOT / 'agents/claude/settings.json').read_bytes(),
+                   ('agents/claude/settings.json',))
+        preference('.claude/CLAUDE.md', policy)
+    elif client == 'codex':
+        preference('.codex/config.toml', (ROOT / 'agents/codex/config.toml').read_bytes(),
+                   ('agents/codex/config.toml',))
+        preference('.codex/AGENTS.md', policy, ('agents/codex/AGENTS.md',))
+    elif client == 'pi':
+        cfg = json.loads((ROOT / 'agents/pi/settings.json').read_text())
+        cfg['packages'] = [p.replace('@STORE@', str(STORE / 'packages')) for p in cfg['packages']]
+        preference('.pi/agent/settings.json', (json.dumps(cfg, indent=2) + '\n').encode(),
+                   ('agents/pi/settings.json', 'pi-settings.json'))
+        preference('.pi/agent/i-have-adhd.json', (ROOT / 'agents/pi/i-have-adhd.json').read_bytes(),
+                   ('agents/pi/i-have-adhd.json', 'pi-i-have-adhd.json'))
+        preference('.pi/agent/AGENTS.md', policy)
+    elif client == 'agy':
+        preference('.gemini/antigravity-cli/settings.json', (ROOT / 'agents/agy/settings.json').read_bytes())
+        preference('.gemini/config/config.json', (ROOT / 'agents/agy/config.json').read_bytes(), merge=agy_swarm)
+        base = '.gemini/config/plugins/dotfiles-workflow/'
+        preference(base + 'plugin.json', b'{"name":"dotfiles-workflow","version":"1.0.0","description":"Shared dotfiles workflow"}\n')
+        preference(base + 'rules/workflow.md', b'---\ntrigger: always_on\n---\n\n' + policy)
+    write_json(STORE / 'clients' / (client + '.json'), {'installed': True})
+
+
+def tree_hash(path):
+    result = {}
+    for entry in path.rglob('*'):
+        if entry.is_symlink() or not (entry.is_file() or entry.is_dir()):
+            raise RuntimeError('unexpected entry in copied skill: ' + str(entry))
+        if entry.is_file():
+            result[str(entry.relative_to(path))] = digest(entry.read_bytes())
+    return result
+
+
+def agy_skill(skill, source):
+    # agy lists real skill directories but skips symlinked directories.
+    dest = HOME / '.gemini/config/plugins/dotfiles-workflow/skills' / skill
+    record = STORE / 'agy-skills' / (skill + '.json')
+    desired = tree_hash(source)
+    if dest.is_symlink() or dest.exists() and not dest.is_dir():
+        raise RuntimeError('Refusing to replace local skill: ' + str(dest))
+    if dest.exists():
+        actual = tree_hash(dest)
+        if actual != read_json(record) and actual != desired:
+            raise RuntimeError('Refusing to replace edited skill: ' + str(dest))
+        if actual == desired:
+            write_json(record, desired)
+            return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage, backup = Path(tmp) / 'new', Path(tmp) / 'previous'
+        shutil.copytree(source, stage)
+        if dest.exists():
+            dest.rename(backup)
+        try:
+            stage.rename(dest)
+            write_json(record, desired)
+        except OSError:
+            if dest.exists():
+                shutil.rmtree(dest)
+            if backup.exists():
+                backup.rename(dest)
+            raise
+
+
+def skill_links(source, target):
+    skill = Path(source['skill']).name
+    for relative in ('.agents/skills', '.claude/skills'):
+        if relative.startswith('.claude') and not configured('claude'):
+            continue
+        managed_link(HOME / relative / skill, target / source['skill'], legacy=(
+            HOME / '.pi/agent/git/github.com/addyosmani/agent-skills/skills' / skill,
+            ROOT.parent / 'mavergreen-shipyard/claude-plugins/mavergreen/skills' / skill))
+
+
+def configured(client):
+    return (STORE / 'clients' / (client + '.json')).is_file()
+
+
+def active_clients():
+    return [c for c in CLIENTS if configured(c) and shutil.which(CLIENTS[c][0])]
+
+
+def latest_tag(url):
+    refs = run('git', 'ls-remote', '--tags', '--refs', url).splitlines()
+    tags = [line.split()[-1] for line in refs if line.split()]
+    tags = [tag for tag in tags if re.fullmatch(r'refs/tags/v?\d+\.\d+\.\d+', tag)]
+    if not tags:
+        raise RuntimeError('no stable release tags at ' + url)
+    return max(tags, key=lambda tag: tuple(map(int, re.findall(r'\d+', tag))))
+
+
+def fetch(package, source, base):
+    releases = base / 'releases'
+    releases.mkdir(parents=True, exist_ok=True)
+    if 'git' in source:
+        url = source['git']
+        ref = latest_tag(url) if source['channel'] == 'stable-tags' else 'HEAD'
+        refs = run('git', 'ls-remote', url, ref, ref + '^{}').splitlines()
+        revision = refs[-1].split()[0] if refs else ''
+        if not re.fullmatch(r'[a-f0-9]{40,64}', revision):
+            raise RuntimeError('cannot resolve ' + url + ' ' + ref)
+        destination = releases / revision
+        if not destination.is_dir():
+            with tempfile.TemporaryDirectory(dir=releases) as tmp:
+                stage = Path(tmp) / 'source'
+                run('git', 'init', '-q', stage)
+                run('git', '-C', stage, 'fetch', '-q', '--depth=1', url, ref)
+                run('git', '-C', stage, 'checkout', '-q', '--detach', 'FETCH_HEAD')
+                if run('git', '-C', stage, 'rev-parse', 'HEAD').strip() != revision:
+                    raise RuntimeError('ref changed during fetch; retry later')
+                stage.rename(destination)
+        return revision, destination
+    spec = source['npm'] + '@' + source['channel']
+    version = json.loads(run('npm', 'view', spec, 'version', '--json'))
+    if not isinstance(version, str) or not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        raise RuntimeError('expected stable npm version for ' + spec)
+    destination = releases / version
+    if not destination.is_dir():
+        with tempfile.TemporaryDirectory(dir=releases) as tmp:
+            stage = Path(tmp) / 'source'
+            stage.mkdir()
+            run('npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', stage,
+                source['npm'] + '@' + version)
+            if read_json(stage / 'node_modules' / source['npm'] / 'package.json')['version'] != version:
+                raise RuntimeError('unexpected installed npm version')
+            stage.rename(destination)
+    return version, destination
+
+
+def plugin_versions(package, source, tree, clients):
+    versions = {}
+    for client in source.get('plugins', []):
+        if client in clients:
+            folder = {'agy': '.antigravity-plugin'}.get(client, '.' + client + '-plugin')
+            manifest = read_json(tree / folder / 'plugin.json', {})
+            if manifest.get('name') != package or not manifest.get('version'):
+                raise RuntimeError('missing or incompatible {} manifest for {}'.format(client, package))
+            versions[client] = manifest['version']
+    if source.get('pi') and not (tree / 'package.json' if 'git' in source else
+                                tree / 'node_modules' / package / 'package.json').is_file():
+        raise RuntimeError('missing Pi package manifest for ' + package)
+    if source.get('skill') and not (tree / source['skill'] / 'SKILL.md').is_file():
+        raise RuntimeError('missing SKILL.md for ' + package)
+    return versions
+
+
+def plugin_entries(client):
+    if client == 'claude':
+        return json.loads(run('claude', 'plugin', 'list', '--json'))
+    if client == 'codex':
+        return json.loads(run('codex', 'plugin', 'list', '--json'))['installed']
+    return json.loads(run('agy', 'plugin', 'list', '--json'))
+
+
+def entry_for(client, package, entries):
+    if client == 'agy':
+        return next((row for row in entries if row.get('name') == package), None)
+    key = 'id' if client == 'claude' else 'pluginId'
+    return next((row for row in entries if row.get(key) == package + '@dotfiles-' + package), None)
+
+
+def register(client, package, base, version):
+    market = base / 'marketplace'
+    name = 'dotfiles-' + package
+    selector = package + '@' + name
+    if client == 'agy':
+        run('agy', 'plugin', 'install', base / 'current')
+    else:
+        managed_link(market / 'plugin', base / 'current')
+        if client == 'claude':
+            write_json(market / '.claude-plugin/marketplace.json', {
+                'name': name, 'owner': {'name': 'Dotfiles'},
+                'plugins': [{'name': package, 'source': './plugin', 'version': version}],
+            })
+            existing = entry_for(client, package, plugin_entries(client))
+            run('claude', 'plugin', 'marketplace', 'add', market, '--json')
+            run('claude', 'plugin', 'update' if existing else 'install', selector)
+        else:
+            write_json(market / '.agents/plugins/marketplace.json', {
+                'name': name, 'plugins': [{'name': package, 'category': 'Productivity',
+                    'source': {'source': 'local', 'path': './plugin'},
+                    'policy': {'installation': 'AVAILABLE', 'authentication': 'ON_INSTALL'}}],
+            })
+            run('codex', 'plugin', 'marketplace', 'add', market, '--json')
+            run('codex', 'plugin', 'add', selector, '--json')
+    entry = entry_for(client, package, plugin_entries(client))
+    if not entry or entry.get('version') != version or not entry.get('enabled'):
+        raise RuntimeError('{} did not report enabled {} {}'.format(client, package, version))
+
+
+def update_package(name, source, clients):
+    base = STORE / 'packages' / name
+    current = base / 'current'
+    state_file = base / 'state.json'
+    state = read_json(state_file, {})
+    old = current.resolve() if current.is_symlink() else None
+    if (base / 'hold').exists():
+        print(name + ': held')
+        return
+    revision, tree = fetch(name, source, base)
+    versions = plugin_versions(name, source, tree, clients)
+    if source.get('skill'):
+        skill_links(source, current)
+    for client in versions:
+        if client not in state.get('versions', {}):
+            entries = plugin_entries(client)
+            if any(row.get('name', row.get('id', '').split('@')[0]) == name for row in entries):
+                if not (base / ('owns-' + client)).is_file():
+                    raise RuntimeError('{} already has {}; migrate that plugin explicitly first'.format(client, name))
+    if old and old != tree and any(
+            state.get('versions', {}).get(client) == version for client, version in versions.items()):
+        raise RuntimeError('source moved without a plugin version bump; keeping the verified revision')
+    changed = []
+    try:
+        if old != tree:
+            swap_link(current, tree)
+        for client, version in versions.items():
+            entry = entry_for(client, name, plugin_entries(client))
+            if (old == tree and state.get('versions', {}).get(client) == version and
+                    entry and entry.get('version') == version and entry.get('enabled')):
+                continue
+            # Mark the slot before invoking a client: it may partially succeed.
+            atomic(base / ('owns-' + client), b'')
+            changed.append(client)
+            register(client, name, base, version)
+        if source.get('skill') and configured('agy'):
+            agy_skill(Path(source['skill']).name, tree / source['skill'])
+        write_json(state_file, {'revision': revision, 'versions': versions})
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        if old:
+            swap_link(current, old)
+        elif current.is_symlink():
+            current.unlink()
+        for client in changed:
+            previous = state.get('versions', {}).get(client)
+            if previous and old:
+                try:
+                    register(client, name, base, previous)
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                    print('Rollback incomplete: ' + str(error), file=sys.stderr)
+            else:
+                print('{}: registration may be partial; run agents-doctor'.format(client), file=sys.stderr)
+        raise
+    print('{}: {}'.format(name, revision))
+
+
+@contextmanager
+def update_lock():
+    import fcntl
+    with (STORE / 'update.lock').open('a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def update():
+    errors = False
+    clients = active_clients()
+    for package, source in SOURCES.items():
+        if not source.get('skill') and not ({*source.get('plugins', []), *(['pi'] if source.get('pi') else [])} & set(clients)):
+            continue
+        try:
+            update_package(package, source, clients)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print('{}: {}'.format(package, error), file=sys.stderr)
+            errors = True
+    return int(errors)
+
+
+def doctor():
+    errors = False
+    options = {'claude': 'native subagents', 'codex': 'native subagents',
+               'agy': 'native subagents (not Swarm)', 'pi': 'pi-subagents'}
+    entries = {}
+    for client in CLIENTS:
+        if client not in active_clients():
+            print('{}: not managed or CLI unavailable'.format(client))
+            continue
+        try:
+            if client != 'pi':
+                entries[client] = plugin_entries(client)
+            print('{}: configured; delegation: {} (not smoke-tested)'.format(client, options[client]))
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print('{}: cannot inspect: {}'.format(client, error))
+            errors = True
+    if 'pi' in active_clients():
+        try:
+            listed = run('pi', 'list')
+            for package, source in SOURCES.items():
+                path = STORE / 'packages' / package / 'current'
+                if source.get('pi') and not any(str(candidate) in listed for candidate in (path, path.resolve())):
+                    print('pi: missing configured package ' + package)
+                    errors = True
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            print('pi: cannot inspect: ' + str(error))
+            errors = True
+    if configured('agy') and read_json(HOME / '.gemini/config/config.json', {}).get('plugins', {}).get('swarm', {}).get('enabled') is not False:
+        print('agy: Swarm is not explicitly disabled')
+        errors = True
+    for name, source in SOURCES.items():
+        base = STORE / 'packages' / name
+        state = read_json(base / 'state.json', {})
+        current = base / 'current'
+        print('{}: {}{}'.format(name, state.get('revision', 'not fetched'),
+                                 ' (held)' if (base / 'hold').exists() else ''))
+        if not state or not current.exists() or current.resolve().name != state.get('revision'):
+            if source.get('skill') or any(c in active_clients() for c in source.get('plugins', [])) or source.get('pi') and 'pi' in active_clients():
+                errors = True
+        for client in source.get('plugins', []):
+            if client in entries:
+                entry = entry_for(client, name, entries[client])
+                expected = state.get('versions', {}).get(client)
+                ok = entry and expected and entry.get('version') == expected and entry.get('enabled')
+                print('  {}: {}'.format(client, expected if ok else 'missing, disabled, or version drift'))
+                errors |= not bool(ok)
+        if source.get('skill'):
+            skill = Path(source['skill']).name
+            if 'agy' in entries:
+                workflow = entry_for('agy', 'dotfiles-workflow', entries['agy']) or {}
+                if not workflow.get('enabled') or skill not in workflow.get('skills', []):
+                    print('  agy does not report skill: ' + skill)
+                    errors = True
+            for relative, enabled in (('.agents/skills', True), ('.claude/skills', configured('claude')),
+                                      ('.gemini/config/plugins/dotfiles-workflow/skills', configured('agy'))):
+                if enabled and not (HOME / relative / skill / 'SKILL.md').is_file():
+                    print('  missing skill: ' + str(HOME / relative / skill))
+                    errors = True
+    return int(errors)
+
+
+def schedule():
+    # Capture the interactive tool PATH; cron typically starts with a minimal PATH.
+    wrapper = STORE / 'daily-update'
+    script = '#!/bin/sh\nexport PATH={}\nexec {} {} update >>{} 2>&1\n'.format(
+        *(shlex.quote(str(s)) for s in (os.environ['PATH'], sys.executable,
+                                       ROOT / 'scripts/agents', STORE / 'update.log')))
+    atomic(wrapper, script.encode())
+    wrapper.chmod(0o700)
+    env = {**os.environ, 'LC_ALL': 'C'}
+    listing = subprocess.run(['crontab', '-l'], capture_output=True, text=True, env=env)
+    if listing.returncode and 'no crontab for' not in listing.stderr.lower():
+        raise RuntimeError('cannot read crontab: ' + listing.stderr.strip())
+    marker = ' # dotfiles-agents-daily'
+    lines = [line for line in listing.stdout.splitlines() if not line.endswith(marker)]
+    lines.append('17 4 * * * ' + shlex.quote(str(wrapper)).replace('%', '\\%') + marker)
+    subprocess.run(['crontab', '-'], input='\n'.join(lines) + '\n', text=True, check=True, env=env)
+    print('Scheduled daily plugin updates at 04:17; log: ' + str(STORE / 'update.log'))
+    return 0
+
+
+def check_profile_paths():
+    for variable, expected in (('CLAUDE_CONFIG_DIR', '.claude'), ('CODEX_HOME', '.codex'),
+                               ('PI_CODING_AGENT_DIR', '.pi/agent')):
+        if os.environ.get(variable) and Path(os.environ[variable]).expanduser().resolve() != HOME / expected:
+            raise RuntimeError(variable + ' selects a custom profile; unset it to manage the default profile')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('install', 'bootstrap', 'update', 'doctor', 'schedule'))
+    parser.add_argument('clients', nargs='*', metavar='HARNESS')
+    args = parser.parse_args()
+    check_profile_paths()
+    selected = args.clients or list(CLIENTS)
+    if not set(selected) <= CLIENTS.keys():
+        parser.error('choose from ' + ', '.join(CLIENTS))
+    if args.command == 'doctor':
+        return doctor()
+    STORE.mkdir(parents=True, exist_ok=True)
+    with update_lock():
+        if args.command == 'schedule':
+            return schedule()
+        if args.command in ('install', 'bootstrap'):
+            for client in selected:
+                install(client)
+        if args.command in ('bootstrap', 'update'):
+            return update()
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

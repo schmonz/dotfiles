@@ -6,8 +6,9 @@ none:
 LINK = sh ./scripts/link-dotfile
 
 .PHONY: default none dotfiles dotfiles-shell-common dotfiles-typical dotfiles-ssh dotfiles-synonyms \
-	dotfiles-agents dotfiles-agents-generic dotfiles-agents-claude \
-	dotfiles-agents-codex dotfiles-agents-pi test
+	dotfiles-agents dotfiles-agents-claude \
+	dotfiles-agents-codex dotfiles-agents-pi dotfiles-agents-agy \
+	agents-bootstrap agents-update agents-doctor agents-schedule test
 
 dotfiles: dotfiles-typical dotfiles-ssh dotfiles-synonyms dotfiles-agents
 
@@ -31,27 +32,36 @@ dotfiles-synonyms: dotfiles-typical
 	$(LINK) "$${HOME}/.bashrc" "$${HOME}/.zshrc"
 	$(LINK) "$${HOME}/.bashrc" "$${HOME}/.kshrc"
 
-dotfiles-agents: dotfiles-agents-claude dotfiles-agents-codex dotfiles-agents-pi
+# Only bootstrap/update fetch code. Select clients with e.g. AGENT_HARNESSES=pi.
+AGENTS = python3 scripts/agents
+AGENT_HARNESSES =
 
-# External skill checkouts may arrive after installation. See agents/README.md.
-dotfiles-agents-generic:
-	mkdir -p "$${HOME}/.agents/skills"
-	$(LINK) --allow-missing "$${HOME}/.pi/agent/git/github.com/addyosmani/agent-skills/skills/doubt-driven-development" "$${HOME}/.agents/skills/doubt-driven-development"
-	$(LINK) --allow-missing "$$(pwd)/../mavergreen-shipyard/claude-plugins/mavergreen/skills/mavergreen-conventions" "$${HOME}/.agents/skills/mavergreen-conventions"
+dotfiles-agents:
+	$(AGENTS) install $(AGENT_HARNESSES)
 
-dotfiles-agents-claude: dotfiles-agents-generic
-	mkdir -p "$${HOME}/.claude"
-	$(LINK) "$$(pwd)/agents/claude/settings.json" "$${HOME}/.claude/settings.json"
+dotfiles-agents-claude:
+	$(AGENTS) install claude
 
-dotfiles-agents-codex: dotfiles-agents-generic
-	mkdir -p "$${HOME}/.codex"
-	$(LINK) "$$(pwd)/agents/codex/config.toml" "$${HOME}/.codex/config.toml"
-	$(LINK) "$$(pwd)/agents/codex/AGENTS.md" "$${HOME}/.codex/AGENTS.md"
+dotfiles-agents-codex:
+	$(AGENTS) install codex
 
-dotfiles-agents-pi: dotfiles-agents-generic
-	mkdir -p "$${HOME}/.pi/agent"
-	$(LINK) "$$(pwd)/agents/pi/settings.json" "$${HOME}/.pi/agent/settings.json"
-	$(LINK) "$$(pwd)/agents/pi/i-have-adhd.json" "$${HOME}/.pi/agent/i-have-adhd.json"
+dotfiles-agents-pi:
+	$(AGENTS) install pi
+
+dotfiles-agents-agy:
+	$(AGENTS) install agy
+
+agents-bootstrap:
+	$(AGENTS) bootstrap $(AGENT_HARNESSES)
+
+agents-update:
+	$(AGENTS) update
+
+agents-doctor:
+	$(AGENTS) doctor
+
+agents-schedule:
+	$(AGENTS) schedule
 
 test:
 	PYTHONDONTWRITEBYTECODE=1 TEST_MAKE="$(MAKE)" python3 -m unittest discover -s tests

@@ -1,0 +1,36 @@
+{
+  "superpowers": {
+    "git": "https://github.com/obra/superpowers.git",
+    "channel": "stable-tags",
+    "plugins": [
+      "claude",
+      "codex",
+      "agy"
+    ],
+    "pi": true
+  },
+  "i-have-adhd": {
+    "git": "https://github.com/ayghri/i-have-adhd.git",
+    "channel": "default-branch",
+    "plugins": [
+      "claude",
+      "codex"
+    ],
+    "pi": true
+  },
+  "agent-skills": {
+    "git": "https://github.com/addyosmani/agent-skills.git",
+    "channel": "default-branch",
+    "skill": "skills/doubt-driven-development"
+  },
+  "shipyard": {
+    "git": "https://github.com/Mavergreen/shipyard.git",
+    "channel": "default-branch",
+    "skill": "claude-plugins/mavergreen/skills/mavergreen-conventions"
+  },
+  "pi-subagents": {
+    "npm": "pi-subagents",
+    "channel": "latest",
+    "pi": true
+  }
+}

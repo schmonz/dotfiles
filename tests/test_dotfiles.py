@@ -159,32 +159,59 @@ class DotfilesTests(unittest.TestCase):
             ".shell-common": "shell-common",
             ".claude/settings.json": "agents/claude/settings.json",
             ".codex/config.toml": "agents/codex/config.toml",
-            ".codex/AGENTS.md": "agents/codex/AGENTS.md",
+            ".codex/AGENTS.md": "agents/policy.md",
+            ".claude/CLAUDE.md": "agents/policy.md",
+            ".pi/agent/AGENTS.md": "agents/policy.md",
+            ".gemini/config/config.json": "agents/agy/config.json",
             ".pi/agent/settings.json": "agents/pi/settings.json",
             ".pi/agent/i-have-adhd.json": "agents/pi/i-have-adhd.json",
             ".ssh/config": "ssh-config",
             ".profile": "profile",
         }
         for destination, source in expected.items():
-            self.assertEqual((self.home / destination).resolve(), self.checkout / source)
-        for name in ("doubt-driven-development", "mavergreen-conventions"):
-            link = self.home / ".agents/skills" / name
-            self.assertTrue(link.is_symlink())
-            self.assertFalse(link.exists())
+            installed = self.home / destination
+            if not destination.startswith(('.profile', '.ssh/', '.shell-common')):
+                self.assertFalse(installed.is_symlink())
+                if destination.endswith('/agent/settings.json'):
+                    config = json.loads(installed.read_text())
+                    self.assertEqual(config['defaultModel'], 'gpt-6.2-sol')
+                    self.assertTrue(all(p.startswith(str(self.home)) for p in config['packages']))
+                else:
+                    self.assertEqual(installed.read_bytes(), (self.checkout / source).read_bytes())
+            else:
+                self.assertEqual(installed.resolve(), self.checkout / source)
+        self.assertFalse((self.home / '.agents/skills').exists())
 
-    def test_skill_links_resolve_when_external_checkouts_arrive(self):
-        result = self.make("dotfiles-agents")
+    def test_migrate_old_pi_links_without_writing_to_checkout(self):
+        agent = self.home / '.pi/agent'
+        agent.mkdir(parents=True)
+        old = self.checkout / 'pi-settings.json'
+        old.write_text('{"deviceId":"local"}')
+        (agent / 'settings.json').symlink_to(old)
+        (agent / 'i-have-adhd.json').symlink_to(self.checkout / 'pi-i-have-adhd.json')
+        result = self.make('dotfiles-agents-pi')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        doubt = self.home / ".pi/agent/git/github.com/addyosmani/agent-skills/skills/doubt-driven-development"
-        mavergreen = self.checkout.parent / "mavergreen-shipyard/claude-plugins/mavergreen/skills/mavergreen-conventions"
-        for source in (doubt, mavergreen):
-            source.mkdir(parents=True)
-            (source / "SKILL.md").write_text("downloaded skill")
-        for name, source in (("doubt-driven-development", doubt), ("mavergreen-conventions", mavergreen)):
-            link = self.home / ".agents/skills" / name
-            self.assertEqual(link.resolve(strict=True), source)
-            self.assertEqual((link / "SKILL.md").read_text(), "downloaded skill")
-        self.assertFalse((self.home / "trees").exists())
+        self.assertEqual(old.read_text(), '{"deviceId":"local"}')
+        self.assertFalse((agent / 'settings.json').is_symlink())
+        self.assertFalse((agent / 'i-have-adhd.json').is_symlink())
+
+    def test_agent_installer_does_not_overwrite_unmanaged_settings(self):
+        config = self.home / '.codex/config.toml'
+        config.parent.mkdir()
+        config.write_text('model = "local"\n')
+        result = self.make('dotfiles-agents-codex')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(config.read_text(), 'model = "local"\n')
+
+    def test_maintains_swarm_off_without_clobbering_other_abilities(self):
+        result = self.make('dotfiles-agents-agy')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        config = self.home / '.gemini/config/config.json'
+        config.write_text('{"plugins":{"swarm":{"enabled":true},"local":{"enabled":true}}}')
+        result = self.make('dotfiles-agents-agy')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(config.read_text())['plugins'],
+                         {'swarm': {'enabled': False}, 'local': {'enabled': True}})
 
     def test_make_reports_conflict(self):
         (self.home / ".ackrc").write_text("local")
@@ -197,8 +224,8 @@ class DotfilesTests(unittest.TestCase):
         (self.checkout / "agents/pi/settings.json").unlink()
         result = self.make("dotfiles-agents-pi")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing dotfile source:", result.stderr)
-        self.assertFalse((self.home / ".pi/agent/settings.json").is_symlink())
+        self.assertIn("settings.json", result.stderr)
+        self.assertFalse((self.home / ".pi/agent/settings.json").exists())
 
     def test_helper_conflict_prevents_shell_link_installation(self):
         (self.home / ".shell-common").write_text("local")

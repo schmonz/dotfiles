@@ -1,26 +1,11 @@
 {
-  "lastChangelogVersion": "1.5.2",
   "defaultProvider": "openai",
-  "defaultModel": "gpt-6.1-sol",
+  "defaultModel": "gpt-6.2-sol",
   "defaultThinkingLevel": "medium",
   "tuiMode": "regular",
   "packages": [
-    "git:github.com/obra/superpowers",
-    "git:github.com/ayghri/i-have-adhd",
-    "npm:pi-subagents",
-    "git:github.com/Mavergreen/shipyard",
-    {
-      "source": "git:github.com/addyosmani/agent-skills",
-      "extensions": [],
-      "skills": [
-        "skills/doubt-driven-development"
-      ],
-      "prompts": [],
-      "themes": []
-    }
-  ],
-  "deviceId": "74b3a640-6588-4cea-8c7b-f56f1a183807",
-  "extensionChangelogVersions": {
-    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.89.0"
-  }
+    "@STORE@/superpowers/current",
+    "@STORE@/i-have-adhd/current",
+    "@STORE@/pi-subagents/current/node_modules/pi-subagents"
+  ]
 }
