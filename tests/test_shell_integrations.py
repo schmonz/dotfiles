@@ -111,6 +111,7 @@ class IntegrationTests(unittest.TestCase):
                  "USER": "dotfiles-test", "SSH_AUTH_SOCK": "/tmp/ssh-agent-dotfiles-test-tmux",
                  "TMUX": "", "INTELLIJ_ENVIRONMENT_READER": "", "ENV": "", "BASH_ENV": "",
                  "HISTFILE": "/dev/null", "TRACE": str(self.trace), "DOTFILES_SSH_AGENT": "",
+                 "XDG_CACHE_HOME": "",
                  # Keep the real launchd agents and lock out of reach.
                  "_DOTFILES_LAUNCHD_TMP": str((home or self.home) / "launchd"),
                  "TMPDIR": str(home or self.home)},
@@ -368,13 +369,14 @@ class IntegrationTests(unittest.TestCase):
         return home, self.agent_socket(home), self.system_agent(home)
 
     def check_agents_everywhere(self, home, onepassword, system, check, interactive=True,
-                                held=(), before=None):
+                                held=(), before=None, after=PRINT_SOCK):
         for shell in available_shells():
             with self.subTest(shell=shell):
                 Path(str(onepassword) + ".keys").write_text("".join(k + "\n" for k in self.offered))
                 Path(str(system) + ".keys").write_text("".join(k + "\n" for k in held))
                 (home / "op.log").unlink(missing_ok=True)
-                result = self.run_shell("profile", PRINT_SOCK, interactive=interactive, shell=shell,
+                (home / "ssh-add.log").unlink(missing_ok=True)
+                result = self.run_shell("profile", after, interactive=interactive, shell=shell,
                     home=home, before=before or "unset SSH_CONNECTION; export SSH_AUTH_SOCK=" + shlex.quote(str(system)))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("PRIVATE", result.stdout + result.stderr)
@@ -393,12 +395,52 @@ class IntegrationTests(unittest.TestCase):
         # Each op call may ask to unlock 1Password: list the items, then fetch every key at once.
         self.assertEqual(self.op_calls(home), ["item list --categories SSH Key --format json", "inject"])
 
+    def public_key_cache(self, home):
+        return home / '.cache/dotfiles/1password-ssh-keys'
+
     def test_profile_copies_offered_1password_keys_into_system_agent(self):
         # Only the keys 1Password's agent offers; the private key reaches ssh-add through a pipe.
         self.offered = (ONE,)
         home, onepassword, system = self.agents_home(items=(ONE, TWO))
-        self.check_agents_everywhere(home, onepassword, system,
-            lambda sock: self.assert_copied_with_two_op_calls(home, system, sock))
+        def check(sock):
+            self.assert_copied_with_two_op_calls(home, system, sock)
+            self.assertEqual(self.ssh_add_calls(home).count(str(onepassword) + ' -L'), 1)
+            cache = self.public_key_cache(home)
+            self.assertEqual(cache.read_text(), 'ssh-ed25519 AAAAone\n')
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            # Leave the cache in place. The next shell gets a reset system agent
+            # from the fixture and must copy again, despite seeing that cache.
+        self.check_agents_everywhere(home, onepassword, system, check)
+
+    def test_profile_warm_start_does_not_contact_1password(self):
+        home, onepassword, system = self.agents_home(items=(ONE, TWO))
+        cache = self.public_key_cache(home)
+        cache.parent.mkdir(parents=True)
+        cache.write_text('ssh-ed25519 AAAAone\n')
+        self.offered = (ONE, TWO)
+        def check(sock):
+            self.assertEqual(sock, str(system))
+            self.assertTrue(self.ssh_add_calls(home)[0].startswith(str(system)))
+            self.assertFalse(any(line.startswith(str(onepassword)) for line in self.ssh_add_calls(home)))
+            self.assertEqual(self.op_calls(home), [])
+            self.assertEqual(cache.read_text(), 'ssh-ed25519 AAAAone\n')
+        self.check_agents_everywhere(home, onepassword, system, check, held=(ONE,))
+
+    def test_manual_sync_discovers_added_1password_keys_despite_warm_cache(self):
+        home, onepassword, system = self.agents_home(items=(ONE, TWO))
+        cache = self.public_key_cache(home)
+        cache.parent.mkdir(parents=True)
+        self.offered = (ONE, TWO)
+        def check(sock):
+            self.assertEqual(sock, str(system))
+            self.assertEqual(self.ssh_add_calls(home).count(str(onepassword) + ' -L'), 1)
+            self.assertEqual(cache.read_text(), 'ssh-ed25519 AAAAone\nssh-ed25519 AAAAtwo\n')
+            self.assertIn('ssh-ed25519 AAAAtwo copied', self.held(system))
+            # Reset for the next shell's warm login.
+            cache.write_text('ssh-ed25519 AAAAone\n')
+        cache.write_text('ssh-ed25519 AAAAone\n')
+        self.check_agents_everywhere(home, onepassword, system, check, held=(ONE,),
+                                     after='sync_ssh_keys && ' + PRINT_SOCK)
 
     def test_profile_does_not_copy_into_requested_1password_agent(self):
         self.offered = (ONE,)
@@ -428,8 +470,10 @@ class IntegrationTests(unittest.TestCase):
         # op may show an unlock prompt; ssh host cmd and IDE probes must not trigger one.
         self.offered = (ONE,)
         home, onepassword, system = self.agents_home(items=(ONE,))
-        self.check_agents_everywhere(home, onepassword, system, interactive=False, check=lambda sock:
-            self.assert_system_agent_without_keys(home, system, sock, asked=False))
+        def check(sock):
+            self.assert_system_agent_without_keys(home, system, sock, asked=False)
+            self.assertFalse(any(line.startswith(str(onepassword)) for line in self.ssh_add_calls(home)))
+        self.check_agents_everywhere(home, onepassword, system, interactive=False, check=check)
 
     def test_profile_keeps_system_agent_when_1password_is_locked(self):
         self.offered = (ONE,)
@@ -447,8 +491,10 @@ class IntegrationTests(unittest.TestCase):
     def test_profile_keeps_system_agent_when_a_key_cannot_be_copied(self):
         self.offered = (ONE, TWO)
         home, onepassword, system = self.agents_home(items=(ONE,))
-        self.check_agents_everywhere(home, onepassword, system, lambda sock:
-            self.assertEqual(sock, str(system)))
+        def check(sock):
+            self.assertEqual(sock, str(system))
+            self.assertFalse(self.public_key_cache(home).exists())
+        self.check_agents_everywhere(home, onepassword, system, check)
 
     def test_profile_does_not_ask_op_when_1password_offers_no_keys(self):
         self.offered = ()

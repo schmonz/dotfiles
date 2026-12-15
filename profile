@@ -154,41 +154,35 @@ _set_system_ssh_agent() {
 
 # The keys an agent offers, as "type key" lines (comments differ between agents).
 _dotfiles_agent_keys() (
-	SSH_AUTH_SOCK=$1
-	export SSH_AUTH_SOCK
-	ssh-add -L 2>/dev/null | awk 'NF >= 2 && $1 !~ /^The$/ { print $1, $2 }'
+	keys=$(SSH_AUTH_SOCK=$1 ssh-add -L 2>/dev/null) || return 1
+	printf '%s\n' "$keys" | awk 'NF >= 2 && $1 !~ /^The$/ { print $1, $2 }'
 )
 
-# Does agent $1 hold every key agent $2 offers? An agent offering none says no.
-_dotfiles_agent_holds_keys_of() (
-	wanted=$(_dotfiles_agent_keys "$2")
-	[ -n "$wanted" ] || return 1
-	held=$(_dotfiles_agent_keys "$1")
-	printf '%s\n' "$wanted" | while read -r type key; do
-		printf '%s\n' "$held" | grep -qxF "$type $key" || exit 1
+# Does agent $1 hold every public key in $2? Check whole lines without a grep per key.
+_dotfiles_agent_holds_keys() (
+	[ -n "$2" ] || return 1
+	held=$(_dotfiles_agent_keys "$1") || return 1
+	nl='
+'
+	printf '%s\n' "$2" | while IFS= read -r key; do
+		case "$nl$held$nl" in
+			*"$nl$key$nl"*) ;;
+			*) exit 1 ;;
+		esac
 	done
 )
 
-# Copy into agent $1 the private keys, stored in 1Password, of the keys 1Password's agent $2
-# offers. Each op call may ask to unlock 1Password, so there are two: list the SSH Key items,
-# then inject every item's public and private key at once. The keys go from op through awk to
-# ssh-add in pipes: never a variable, never a file. One shell at a time asks; the others,
-# such as tabs opened together at login, go on without the keys.
+_dotfiles_cached_1password_keys_held() (
+	[ -f "$_onepassword_keys_cache" ] || return 1
+	wanted=$(cat "$_onepassword_keys_cache" 2>/dev/null) || return 1
+	_dotfiles_agent_holds_keys "$1" "$wanted"
+)
+
+# Copy into agent $1 the private keys for the public keys in $2. Each op call may ask
+# to unlock 1Password: list the SSH Key items, then inject every key at once.
+# The private keys go from op through awk to ssh-add in pipes, never on disk.
 _dotfiles_copy_1password_keys() (
 	op=$(_dotfiles_command op) || return 1
-	wanted=$(_dotfiles_agent_keys "$2")
-	[ -n "$wanted" ] || return 1
-	lock="${TMPDIR:-/tmp}/dotfiles-ssh-keys-$(id -u).lock"
-	if ! mkdir "$lock" 2>/dev/null; then
-		holder=$(cat "$lock/pid" 2>/dev/null)
-		[ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && return 1
-		rm -rf "$lock"
-		mkdir "$lock" 2>/dev/null || return 1
-	fi
-	trap 'rm -rf "$lock"' EXIT
-	trap 'exit 1' HUP INT TERM
-	# This subshell's own process: $$ names the login shell, which outlives an interrupted copy.
-	sh -c 'echo "$PPID"' > "$lock/pid"
 	# op item list's JSON, one item per "id" with its vault's "id" after it.
 	template=$("$op" item list --categories "SSH Key" --format json </dev/null 2>/dev/null \
 		| awk -F'"' '/"vault": *[{]/ { invault = 1; next }
@@ -197,7 +191,7 @@ _dotfiles_copy_1password_keys() (
 				else item = $4 }')
 	[ -n "$template" ] || return 1
 	printf '%s\n' "$template" | "$op" inject 2>/dev/null \
-		| WANTED=$wanted SSH_AUTH_SOCK=$1 awk '
+		| WANTED=$2 SSH_AUTH_SOCK=$1 awk '
 			BEGIN { n = split(ENVIRON["WANTED"], w, "\n"); for (i = 1; i <= n; i++) want[w[i]] = 1
 				add = "ssh-add - >/dev/null 2>&1" }
 			/^-----BEGIN / { inkey = 1 }
@@ -207,13 +201,57 @@ _dotfiles_copy_1password_keys() (
 			NF >= 2 { take = (($1 " " $2) in want) }'
 )
 
-# Asking op may prompt to unlock, so only an interactive shell asks; any shell uses a system
-# agent that already holds the keys, and otherwise goes on without them.
+# One shell syncs at a time. Reuse the same 1Password listing for the copy and the
+# final check. Publish only the public keys, and only after the system agent has them.
+_dotfiles_sync_1password_keys() (
+	lock="${TMPDIR:-/tmp}/dotfiles-ssh-keys-$(id -u).lock"
+	if ! mkdir "$lock" 2>/dev/null; then
+		holder=$(cat "$lock/pid" 2>/dev/null)
+		[ -n "$holder" ] && kill -0 "$holder" 2>/dev/null && return 1
+		rm -rf "$lock"
+		mkdir "$lock" 2>/dev/null || return 1
+	fi
+	temporary=
+	trap 'rm -rf "$lock"; if [ -n "$temporary" ]; then rm -f "$temporary"; fi' EXIT
+	trap 'exit 1' HUP INT TERM
+	# This subshell's own process: $$ names the login shell, which outlives an interrupted copy.
+	sh -c 'echo "$PPID"' > "$lock/pid"
+	# A concurrent shell may have just populated the cache before we took the lock.
+	if [ "${2-}" != force ] && _dotfiles_cached_1password_keys_held "$1"; then
+		return 0
+	fi
+	wanted=$(_dotfiles_agent_keys "$_onepassword_sock") || return 1
+	[ -n "$wanted" ] || return 1
+	if ! _dotfiles_agent_holds_keys "$1" "$wanted"; then
+		_dotfiles_copy_1password_keys "$1" "$wanted" || return 1
+		_dotfiles_agent_holds_keys "$1" "$wanted" || return 1
+	fi
+	umask 077
+	directory=${_onepassword_keys_cache%/*}
+	mkdir -p "$directory" || return 1
+	temporary=$(mktemp "$directory/.1password-ssh-keys.XXXXXX") || return 1
+	printf '%s\n' "$wanted" > "$temporary" && mv -f "$temporary" "$_onepassword_keys_cache"
+)
+
+# No refresh timer. New tabs check only the system agent while it still has the
+# cached keys. Run sync_ssh_keys after adding a key to 1Password.
 _hold_1password_keys_in_system_agent() {
-	[ -S "${SSH_AUTH_SOCK-}" ] || return 0
-	_dotfiles_agent_holds_keys_of "$SSH_AUTH_SOCK" "$_onepassword_sock" && return 0
 	[ -n "${PS1-}" ] && [ -z "${INTELLIJ_ENVIRONMENT_READER-}" ] || return 0
-	_dotfiles_copy_1password_keys "$SSH_AUTH_SOCK" "$_onepassword_sock"
+	[ -S "${SSH_AUTH_SOCK-}" ] || return 0
+	_dotfiles_cached_1password_keys_held "$SSH_AUTH_SOCK" && return 0
+	_dotfiles_sync_1password_keys "$SSH_AUTH_SOCK" || :
+}
+
+sync_ssh_keys() {
+	if [ -n "${SSH_CONNECTION-}" ] || ! [ -S "${SSH_AUTH_SOCK-}" ] \
+		|| ! [ -S "$_onepassword_sock" ] || [ "$SSH_AUTH_SOCK" -ef "$_onepassword_sock" ]; then
+		printf '%s\n' 'sync_ssh_keys: needs a local system agent and a 1Password agent socket' >&2
+		return 1
+	fi
+	_dotfiles_sync_1password_keys "$SSH_AUTH_SOCK" force || {
+		printf '%s\n' 'sync_ssh_keys: could not verify the sync; check 1Password and try again' >&2
+		return 1
+	}
 }
 
 _dotfiles_load_apple_ssh_keychain() (
@@ -262,6 +300,7 @@ _set_client_specific() {
 
 # Settings for this machine only, such as DOTFILES_SSH_AGENT.
 [ -f "$HOME/.profile.local" ] && [ -r "$HOME/.profile.local" ] && . "$HOME/.profile.local"
+_onepassword_keys_cache=${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles/1password-ssh-keys
 
 _set_cvs
 _set_pkgsrc_path
