@@ -6,6 +6,16 @@ mode" turns this output preference off for the session. Continue authorized
 work without repeated confirmation. Preserve repository instructions and user
 changes. Do not open pull requests unless asked.
 
+## Paseo
+
+At session start, unless the session is explicitly identified as running
+under Paseo, check whether `PASEO_AGENT_ID` is nonempty. If you need a shell,
+check with `if test -n "${PASEO_AGENT_ID:-}"; then echo paseo; fi`.
+
+Only for sessions identified by either signal, load the `paseo` skill before
+starting work. In those sessions, if the skill is unlisted or fails to load, read
+`~/.agents/skills/paseo/SKILL.md`. If unavailable, mention it briefly and continue.
+
 ## Evidence and review
 
 Measure claims about third-party behavior before recording them in a spec, plan,
