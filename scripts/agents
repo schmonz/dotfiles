@@ -3,12 +3,14 @@
 import argparse
 from contextlib import contextmanager
 from hashlib import sha256
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,9 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home().resolve()
 STORE = HOME / '.local/share/dotfiles-agents'
 SOURCES = json.loads((ROOT / 'agents/sources.json').read_text())
+# The Mac App Store and standalone Tailscale apps do not always put a CLI on PATH.
+TAILSCALE_APP = Path('/Applications/Tailscale.app/Contents/MacOS/Tailscale')
 CLIENTS = {
     'claude': ('claude', '.claude'), 'agy': ('agy', '.gemini/config'),
     'codex': ('codex', '.codex'), 'pi': ('pi', '.pi/agent'),
+    'paseo': ('paseo', '.paseo'),
 }
 
 
@@ -77,7 +82,7 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
-def preference(relative, data, legacy=(), merge=None):
+def preference(relative, data, legacy=(), merge=None, adopt=False):
     path = HOME / relative
     record = STORE / 'preferences' / relative
     previous = read_json(record, {})
@@ -93,18 +98,198 @@ def preference(relative, data, legacy=(), merge=None):
         if current == data:
             if not previous:
                 write_json(record, {'baseline': digest(data), 'installed': digest(data)})
-            return
+            return False
         if previous.get('baseline') == digest(data) and merge is None:
-            return
-        if merge and previous:
+            return False
+        if merge and (previous or adopt):
             data_on_disk = merge(current, data)
-            atomic(path, data_on_disk)
+            if data_on_disk != current:
+                atomic(path, data_on_disk)
             write_json(record, {'baseline': digest(data), 'installed': digest(data_on_disk)})
-            return
+            return data_on_disk != current
         if digest(current) != previous.get('installed'):
             raise RuntimeError('Refusing to overwrite local settings: ' + str(path))
     atomic(path, data)
     write_json(record, {'baseline': digest(data), 'installed': digest(data)})
+    return True
+
+
+def overlay(base, shared):
+    result = dict(base)
+    for key, value in shared.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = overlay(result[key], value)
+        elif isinstance(value, list) and isinstance(result.get(key), list):
+            # Shared items are added; items only this machine lists are kept.
+            result[key] = result[key] + [item for item in value if item not in result[key]]
+        else:
+            result[key] = value
+    return result
+
+
+def differences(actual, shared, prefix=''):
+    for key, value in shared.items():
+        path = prefix + key
+        if isinstance(value, dict) and isinstance(actual.get(key), dict):
+            yield from differences(actual[key], value, path + '.')
+        elif isinstance(value, list) and isinstance(actual.get(key), list):
+            if any(item not in actual[key] for item in value):
+                yield path
+        elif actual.get(key, object()) != value:
+            yield path
+
+
+def main_checkout():
+    # A linked worktree (e.g. under ~/.paseo/worktrees) is not where sibling checkouts live.
+    try:
+        common = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--git-common-dir'],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ROOT
+    if common.returncode:
+        return ROOT
+    # Older git prints this relative to ROOT; newer git may print it absolute.
+    return (ROOT / common.stdout.strip()).resolve().parent
+
+
+def paseo_shared():
+    text = (ROOT / 'agents/paseo/config.json').read_text()
+    shared = json.loads(text.replace('@TREES@', json.dumps(str(main_checkout().parent))[1:-1]))
+    # Daemons reject Host headers other than localhost and IPs unless the name is allowed.
+    shared.setdefault('daemon', {})['hostnames'] = paseo_fleet()['hosts']
+    return shared
+
+
+def paseo_fleet():
+    return json.loads((ROOT / 'agents/paseo/fleet.json').read_text())
+
+
+def tailscale_cli():
+    if shutil.which('tailscale'):
+        return 'tailscale'
+    if os.access(str(TAILSCALE_APP), os.X_OK):
+        return str(TAILSCALE_APP)
+    return None
+
+
+def tailscale_self():
+    """This machine's MagicDNS name, which can differ from its OS hostname, or None."""
+    cli = tailscale_cli()
+    if cli:
+        try:
+            name = json.loads(run(cli, 'status', '--json'))['Self']['DNSName'].split('.')[0]
+            if name:
+                return name.lower()
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, OSError,
+                subprocess.SubprocessError):
+            pass
+    return None
+
+
+def paseo_self():
+    return tailscale_self() or socket.gethostname().split('.')[0].lower()
+
+
+def paseo_wanted(config, shared=None):
+    """The shared keys as they apply to this config."""
+    shared = json.loads(json.dumps(shared or paseo_shared()))
+    daemon = config.get('daemon') if isinstance(config.get('daemon'), dict) else {}
+    if daemon.get('hostnames') is True:
+        # Already allows any host; a list would narrow it.
+        del shared['daemon']['hostnames']
+    elif 'hostnames' not in daemon and isinstance(daemon.get('allowedHosts'), list):
+        # Paseo ignores the legacy key once hostnames exists, so carry its names over.
+        legacy = daemon['allowedHosts']
+        shared['daemon']['hostnames'] = legacy + [h for h in shared['daemon']['hostnames'] if h not in legacy]
+    return shared
+
+
+def paseo_peers():
+    """Fleet hosts other than this one, keyed by the target Paseo reports for them."""
+    fleet = paseo_fleet()
+    me = paseo_self()
+    return {'tcp://{}:{}'.format(host, fleet['port']): host for host in fleet['hosts'] if host != me}
+
+
+def paseo(*args):
+    # Always name the home, so the CLI talks to the daemon this installer configures.
+    return run('paseo', *args, '--home', str(HOME / '.paseo'))
+
+
+def paseo_register_fleet():
+    if not shutil.which('paseo'):
+        print('paseo: fleet hosts not registered: paseo CLI not found', file=sys.stderr)
+        return
+    pending = STORE / 'paseo-reload-pending'
+    try:
+        if pending.exists():
+            try:
+                paseo('daemon', 'reload')
+            except RuntimeError as error:
+                # A stopped daemon reads config.json when it starts; nothing is left to reload.
+                if 'DAEMON_NOT_RUNNING' not in str(error):
+                    raise
+            pending.unlink()
+        rows = json.loads(paseo('host', 'ls', '--json'))
+        peers = paseo_peers()
+        port = paseo_fleet()['port']
+        for row in rows:
+            if row.get('metadata', {}).get('managed-by') == 'dotfiles' and row['targetDescription'] not in peers:
+                paseo('host', 'rm', row['registrationId'])
+        present = {row['targetDescription'] for row in rows}
+        for target, host in peers.items():
+            if target not in present:
+                paseo('host', 'add', '{}:{}'.format(host, port), '--label', host,
+                      '--meta', 'managed-by=dotfiles')
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        print('paseo: fleet hosts not registered: ' + str(error), file=sys.stderr)
+    paseo_announce()
+
+
+def paseo_announce():
+    """Register this machine with each reachable peer, so adding a host needs one install."""
+    me, fleet = tailscale_self(), paseo_fleet()
+    if me is None:
+        # Announcing a guessed name could register some other machine everywhere.
+        print('paseo: this machine not announced to peers: its Tailscale name is unknown', file=sys.stderr)
+        return
+    if me not in fleet['hosts']:
+        return
+    target = 'tcp://{}:{}'.format(me, fleet['port'])
+    for host in paseo_peers().values():
+        try:
+            # By address: a peer allows only its own names in Host headers, IPs always.
+            address = socket.gethostbyname(host)
+            # A short name can resolve off the tailnet (MagicDNS down, LAN search domains).
+            if ipaddress.ip_address(address) not in ipaddress.ip_network('100.64.0.0/10'):
+                raise ValueError('{} is not a Tailscale address'.format(address))
+            daemon = '{}:{}'.format(address, fleet['port'])
+            rows = json.loads(run('paseo', 'host', 'ls', '--json', '--host', daemon))
+            if not any(row.get('targetDescription') == target for row in rows):
+                run('paseo', 'host', 'add', '{}:{}'.format(me, fleet['port']), '--label', me,
+                    '--meta', 'managed-by=dotfiles', '--host', daemon)
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+            print('paseo: {} not told about this machine: {}'.format(host, error), file=sys.stderr)
+
+
+def paseo_config(data):
+    path = HOME / '.paseo/config.json'
+    try:
+        config = json.loads(data)
+    except ValueError as error:
+        raise ValueError('{}: {}'.format(path, error))
+    if not isinstance(config, dict):
+        raise ValueError('{}: expected a JSON object'.format(path))
+    return config
+
+
+def paseo_merge(current, desired):
+    # Only the shared keys are managed; listen addresses, auth, and keys stay per machine.
+    config = paseo_config(current)
+    merged = overlay(config, paseo_wanted(config, json.loads(desired)))
+    if merged == config:
+        return current
+    return (json.dumps(merged, indent=2) + '\n').encode()
 
 
 def agy_swarm(current, desired):
@@ -137,6 +322,19 @@ def install(client):
         base = '.gemini/config/plugins/dotfiles-workflow/'
         preference(base + 'plugin.json', b'{"name":"dotfiles-workflow","version":"1.0.0","description":"Shared dotfiles workflow"}\n')
         preference(base + 'rules/workflow.md', b'---\ntrigger: always_on\n---\n\n' + policy)
+    elif client == 'paseo':
+        # Paseo keeps its home and config private and rewrites config.json itself.
+        (HOME / '.paseo').mkdir(mode=0o700, exist_ok=True)
+        shared = paseo_shared()
+        changed = preference('.paseo/config.json', (json.dumps(shared, indent=2) + '\n').encode(),
+                             merge=paseo_merge, adopt=True)
+        plugin = Path(shared['plugins']['flat-sessions']['path'])
+        if not (plugin / 'paseo-plugin.json').is_file():
+            print('paseo: plugin checkout not found (Paseo skips it): ' + str(plugin), file=sys.stderr)
+        if changed:
+            # Kept until a reload succeeds, so a missed reload is retried on the next run.
+            atomic(STORE / 'paseo-reload-pending', b'')
+        paseo_register_fleet()
     write_json(STORE / 'clients' / (client + '.json'), {'installed': True})
 
 
@@ -392,6 +590,10 @@ def doctor():
                'agy': 'native subagents (not Swarm)', 'pi': 'pi-subagents'}
     entries = {}
     for client in CLIENTS:
+        if client == 'paseo' and configured('paseo'):
+            # Paseo preferences are a file; its CLI is not needed to check them.
+            print('paseo: configured; shared preferences checked below')
+            continue
         if client not in active_clients():
             print('{}: not managed or CLI unavailable'.format(client))
             continue
@@ -416,6 +618,31 @@ def doctor():
     if configured('agy') and read_json(HOME / '.gemini/config/config.json', {}).get('plugins', {}).get('swarm', {}).get('enabled') is not False:
         print('agy: Swarm is not explicitly disabled')
         errors = True
+    if configured('paseo'):
+        try:
+            config = paseo_config((HOME / '.paseo/config.json').read_bytes())
+            for key in differences(config, paseo_wanted(config)):
+                print('paseo: shared preference differs: ' + key)
+                errors = True
+        except (ValueError, OSError) as error:
+            print('paseo: cannot read: ' + str(error))
+            errors = True
+        if paseo_self() not in paseo_fleet()['hosts']:
+            print('paseo: this machine ({}) is not in fleet.json'.format(paseo_self()))
+            errors = True
+        if (STORE / 'paseo-reload-pending').exists():
+            print('paseo: config changed but daemon not reloaded; restart Paseo or rerun the install')
+            errors = True
+        if shutil.which('paseo'):
+            try:
+                rows = {row['targetDescription']: row for row in json.loads(paseo('host', 'ls', '--json'))}
+                for target, host in sorted(paseo_peers().items(), key=lambda item: item[1]):
+                    # Offline peers (asleep, Paseo quit) are normal; a missing registration is not.
+                    print('paseo: {}: {}'.format(host, rows[target]['status'] if target in rows else 'not registered'))
+                    errors |= target not in rows
+            except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+                print('paseo: cannot list fleet hosts: ' + str(error))
+                errors = True
     for name, source in SOURCES.items():
         base = STORE / 'packages' / name
         state = read_json(base / 'state.json', {})
@@ -469,7 +696,7 @@ def schedule():
 
 def check_profile_paths():
     for variable, expected in (('CLAUDE_CONFIG_DIR', '.claude'), ('CODEX_HOME', '.codex'),
-                               ('PI_CODING_AGENT_DIR', '.pi/agent')):
+                               ('PI_CODING_AGENT_DIR', '.pi/agent'), ('PASEO_HOME', '.paseo')):
         if os.environ.get(variable) and Path(os.environ[variable]).expanduser().resolve() != HOME / expected:
             raise RuntimeError(variable + ' selects a custom profile; unset it to manage the default profile')
 

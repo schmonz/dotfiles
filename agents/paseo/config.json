@@ -1,0 +1,13 @@
+{
+  "pluginsEnabled": true,
+  "plugins": {
+    "flat-sessions": {
+      "source": "directory",
+      "path": "@TREES@/paseo-flat-sessions",
+      "enabled": true
+    }
+  },
+  "agents": {
+    "resumeOnStartup": true
+  }
+}

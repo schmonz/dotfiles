@@ -7,7 +7,7 @@ LINK = sh ./scripts/link-dotfile
 
 .PHONY: default none dotfiles dotfiles-shell-common dotfiles-typical dotfiles-ssh dotfiles-synonyms \
 	dotfiles-agents dotfiles-agents-claude \
-	dotfiles-agents-codex dotfiles-agents-pi dotfiles-agents-agy \
+	dotfiles-agents-codex dotfiles-agents-pi dotfiles-agents-agy dotfiles-agents-paseo \
 	agents-bootstrap agents-update agents-doctor agents-schedule test
 
 dotfiles: dotfiles-typical dotfiles-ssh dotfiles-synonyms dotfiles-agents
@@ -50,6 +50,9 @@ dotfiles-agents-pi:
 
 dotfiles-agents-agy:
 	$(AGENTS) install agy
+
+dotfiles-agents-paseo:
+	$(AGENTS) install paseo
 
 agents-bootstrap:
 	$(AGENTS) bootstrap $(AGENT_HARNESSES)

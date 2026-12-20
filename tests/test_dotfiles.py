@@ -144,10 +144,18 @@ class DotfilesTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(destination.read_text(), "local")
 
-    def make(self, *targets):
+    def make(self, *targets, **env):
+        # Paseo sessions export PASEO_HOME for the real home, not this test's.
+        inherited = {k: v for k, v in os.environ.items() if k != "PASEO_HOME"}
+        # A stub paseo keeps installs from reaching real daemons, local or on the tailnet.
+        stub = self.home.parent / "stub bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "paseo").write_text('#!/bin/sh\necho "{\\"error\\":\\"stub\\"}"; exit 1\n')
+        (stub / "paseo").chmod(0o755)
+        inherited["PATH"] = str(stub) + os.pathsep + inherited["PATH"]
         return subprocess.run(
             [MAKE, *targets], cwd=self.checkout,
-            env={**os.environ, "HOME": str(self.home)},
+            env={**inherited, "HOME": str(self.home), **env},
             capture_output=True, text=True,
         )
 
@@ -181,6 +189,61 @@ class DotfilesTests(unittest.TestCase):
             else:
                 self.assertEqual(installed.resolve(), self.checkout / source)
         self.assertFalse((self.home / '.agents/skills').exists())
+        self.assertTrue((self.home / '.paseo/config.json').is_file())
+
+    def paseo_shared(self):
+        return {
+            'pluginsEnabled': True,
+            'plugins': {'flat-sessions': {
+                'source': 'directory',
+                'path': str(self.checkout.parent / 'paseo-flat-sessions'),
+                'enabled': True,
+            }},
+            'agents': {'resumeOnStartup': True},
+            'daemon': {'hostnames': json.loads(
+                (self.checkout / 'agents/paseo/fleet.json').read_text())['hosts']},
+        }
+
+    def test_paseo_new_install_writes_only_shared_preferences_privately(self):
+        result = self.make('dotfiles-agents-paseo')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        config = self.home / '.paseo/config.json'
+        self.assertFalse(config.is_symlink())
+        self.assertEqual(json.loads(config.read_text()), self.paseo_shared())
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(config.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIn('paseo-flat-sessions', result.stderr)
+
+    def test_paseo_merges_shared_keys_and_keeps_machine_settings(self):
+        config = self.home / '.paseo/config.json'
+        config.parent.mkdir()
+        local = {
+            'version': 1,
+            'daemon': {'listen': '127.0.0.1:6767,100.64.0.1:6767', 'auth': {'password': '$2b$10$hash'}},
+            'plugins': {'local-plugin': {'source': 'directory', 'path': '/x', 'enabled': True}},
+            'agents': {'resumeOnStartup': False, 'idleRuntimeCleanup': True},
+        }
+        config.write_text(json.dumps(local))
+        plugin = self.checkout.parent / 'paseo-flat-sessions'
+        plugin.mkdir()
+        (plugin / 'paseo-plugin.json').write_text('{}')
+        for _ in range(2):
+            result = self.make('dotfiles-agents-paseo')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn('paseo-flat-sessions', result.stderr)
+        merged = json.loads(config.read_text())
+        shared = self.paseo_shared()
+        self.assertEqual(merged['version'], 1)
+        self.assertEqual(merged['daemon'], {**local['daemon'], **shared['daemon']})
+        self.assertTrue(merged['pluginsEnabled'])
+        self.assertEqual(merged['plugins'], {**local['plugins'], **shared['plugins']})
+        self.assertEqual(merged['agents'], {'resumeOnStartup': True, 'idleRuntimeCleanup': True})
+
+    def test_paseo_refuses_custom_home(self):
+        result = self.make('dotfiles-agents-paseo', PASEO_HOME=str(self.home / 'elsewhere'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('PASEO_HOME', result.stderr)
+        self.assertFalse((self.home / '.paseo').exists())
 
     def test_migrate_old_pi_links_without_writing_to_checkout(self):
         agent = self.home / '.pi/agent'
