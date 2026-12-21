@@ -9,6 +9,8 @@
 [core]
 	excludesfile = ~/.gitignore_global
 	pager = delta
+	trustctime = false
+	checkStat = minimal
 [alias]
 	graph =    log --graph --all --date=short --pretty=format:'%C(yellow)%h%Creset %Cgreen%ad%Cblue%d%Creset %s %Cgreen[%an]%Creset'
 	guygraph = log --graph       --date=short --pretty=format:'%h %ad | %s%d [%an]'
