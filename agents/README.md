@@ -105,6 +105,22 @@ and keeps running. Paseo data (`paseo.db`, projects, keys, credentials) is never
 managed here, nor is a custom `PASEO_HOME`. The desktop app's own settings are not
 managed.
 
+### Skill patch
+
+[`paseo/skill-agent-replies.patch`](paseo/skill-agent-replies.patch) tells an
+agent that its final response to another agent's prompt goes back to that agent,
+so asks meant for its own human stay out of it, and that it should not relay
+parts of a peer's response meant for someone else. Paseo rewrites its skill on
+update, so reapply by hand on each host after one:
+
+```sh
+for f in ~/.agents/skills/paseo/SKILL.md ~/.claude/skills/paseo/SKILL.md; do
+  patch -N "$f" agents/paseo/skill-agent-replies.patch
+done
+```
+
+Drop it once Paseo ships the same guidance.
+
 ## Updates and trust
 
 [`sources.json`](sources.json) records the upstream, channel, and integration
