@@ -595,7 +595,12 @@ def doctor():
             print('paseo: configured; shared preferences checked below')
             continue
         if client not in active_clients():
-            print('{}: not managed or CLI unavailable'.format(client))
+            if configured(client):
+                print('{}: set up from dotfiles, but CLI not on PATH'.format(client))
+            elif shutil.which(CLIENTS[client][0]):
+                print('{0}: CLI found, but not set up from dotfiles here; run make dotfiles-agents-{0}'.format(client))
+            else:
+                print('{}: CLI not on PATH; not set up from dotfiles here'.format(client))
             continue
         try:
             if client != 'pi':

@@ -187,6 +187,22 @@ class AgentUpdates(unittest.TestCase):
         agents.install('paseo')
         self.assertTrue(json.loads(config.read_text())['agents']['resumeOnStartup'])
 
+    def test_doctor_says_why_a_client_is_not_checked(self):
+        import contextlib
+        import io
+        agents.write_json(agents.STORE / 'clients/codex.json', {'installed': True})
+        output = io.StringIO()
+        found = {'claude', 'paseo'}
+        with patch.object(agents, 'SOURCES', {}), \
+                patch.object(agents.shutil, 'which', lambda name: '/bin/' + name if name in found else None), \
+                contextlib.redirect_stdout(output):
+            agents.doctor()
+        lines = output.getvalue().splitlines()
+        self.assertIn('claude: CLI found, but not set up from dotfiles here; run make dotfiles-agents-claude', lines)
+        self.assertIn('paseo: CLI found, but not set up from dotfiles here; run make dotfiles-agents-paseo', lines)
+        self.assertIn('codex: set up from dotfiles, but CLI not on PATH', lines)
+        self.assertIn('pi: CLI not on PATH; not set up from dotfiles here', lines)
+
     def test_doctor_reports_unreadable_paseo_config_and_continues(self):
         import contextlib
         import io
@@ -198,7 +214,7 @@ class AgentUpdates(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn('paseo: cannot read', output.getvalue())
         # Managed config without the paseo CLI on PATH is still reported as managed.
-        self.assertNotIn('paseo: not managed', output.getvalue())
+        self.assertIn('paseo: configured', output.getvalue())
 
     @unittest.skipUnless(shutil.which('git'), 'needs git')
     def test_paseo_plugin_path_follows_main_checkout_not_worktree(self):
