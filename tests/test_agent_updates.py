@@ -266,6 +266,7 @@ class FakePaseo:
 
 
 class PaseoFleet(unittest.TestCase):
+    # A fixture, not the real fleet.json, so adding a machine there breaks nothing here.
     FLEET = ['atm-card', 'magnetic-babysitter', 'pet-power-plant', 'ultimate-hat']
 
     def setUp(self):
@@ -274,7 +275,8 @@ class PaseoFleet(unittest.TestCase):
         self.home = Path(temp.name).resolve() / 'home'
         self.store = self.home / '.local/share/dotfiles-agents'
         self.store.mkdir(parents=True)
-        context = patch.multiple(agents, HOME=self.home, STORE=self.store)
+        context = patch.multiple(agents, HOME=self.home, STORE=self.store,
+                                 paseo_fleet=lambda: {'port': 6767, 'hosts': list(self.FLEET)})
         context.start()
         self.addCleanup(context.stop)
         me = patch.multiple(agents, paseo_self=lambda: 'ultimate-hat',
