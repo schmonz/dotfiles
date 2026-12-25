@@ -32,6 +32,15 @@ independent. Do not launch another model CLI without authorization.
 
 Use mavergreen-conventions for Mavergreen projects, not unrelated repos.
 
+## Heavy jobs
+
+Start any big build, full test suite, or VM through `big-job`, never directly. It
+waits until this machine has room, and is in the `mavergreen-shipyard` checkout
+under `~/Documents/code/trees`, `~/Documents/trees`, or `~/Documents/shared-trees`:
+`.superpowers/tools/big-job --cpus N --minutes M --name "SESSION: WHAT" -- COMMAND`.
+Exit 75 means the job never started. `.superpowers/load/PLAN.md` there says more.
+On a machine without that checkout, run the job directly.
+
 ## Commit attribution
 
 For material agent contributions, append `AI-Assisted-By: <harness> / <actual model>`
